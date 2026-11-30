@@ -181,6 +181,7 @@ func (cli *Client) resolveStatusBroadcastRecipientsWithLookup(ctx context.Contex
 	blacklist := make(map[types.JID]struct{}, len(exclusions))
 	unresolvedExclusions := 0
 	for _, jid := range exclusions {
+		blacklist[baseJID(jid)] = struct{}{}
 		lid, err := resolve(jid)
 		if err != nil {
 			if _, missing := unavailable[baseJID(jid)]; missing {
@@ -225,11 +226,29 @@ func (cli *Client) resolveStatusBroadcastRecipientsWithLookup(ctx context.Contex
 		}
 		if verifiedLIDs != nil && baseJID(jid).Server == types.HiddenUserServer {
 			if _, known := verifiedLIDs[lid]; !known {
-				if skipped == nil {
-					skipped = make(map[types.JID]struct{})
+				if _, alreadySkipped := skipped[lid]; alreadySkipped {
+					continue
 				}
-				skipped[lid] = struct{}{}
-				continue
+				// A saved LID-only contact can have a local PN even though its
+				// number was not part of this audience's forward lookup.
+				pn, err := cli.Store.LIDs.GetPNForLID(ctx, lid)
+				if err != nil {
+					return nil, fmt.Errorf("failed to check status recipient against privacy exclusions: %w", err)
+				}
+				pn = baseJID(pn)
+				if _, denied := blacklist[pn]; denied {
+					blacklist[lid] = struct{}{}
+					continue
+				}
+				forward := lidMap[pn].ToNonAD()
+				if pn.User == "" || pn.Server != types.DefaultUserServer || (!forward.IsEmpty() && forward != lid) {
+					if skipped == nil {
+						skipped = make(map[types.JID]struct{})
+					}
+					skipped[lid] = struct{}{}
+					continue
+				}
+				verifiedLIDs[lid] = struct{}{}
 			}
 		}
 		if _, duplicate := seen[lid]; !duplicate {

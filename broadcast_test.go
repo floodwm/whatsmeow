@@ -34,6 +34,15 @@ type statusLIDStore struct {
 	err      error
 }
 
+func (s statusLIDStore) GetPNForLID(ctx context.Context, lid types.JID) (types.JID, error) {
+	for pn, mapped := range s.mappings {
+		if mapped == lid {
+			return pn, ctx.Err()
+		}
+	}
+	return types.EmptyJID, ctx.Err()
+}
+
 func (s statusLIDStore) GetManyLIDsForPNs(ctx context.Context, pns []types.JID) (map[types.JID]types.JID, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

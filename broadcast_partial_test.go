@@ -79,6 +79,70 @@ func TestStatusBroadcastMissingExclusionKeepsOnlyUnambiguousPeers(t *testing.T) 
 	}
 }
 
+type statusReverseTestStore struct {
+	statusLIDStore
+	reverse map[types.JID]types.JID
+	err     error
+	calls   map[types.JID]int
+}
+
+func (s statusReverseTestStore) GetPNForLID(_ context.Context, lid types.JID) (types.JID, error) {
+	s.calls[lid]++
+	return s.reverse[lid], s.err
+}
+
+func TestStatusBroadcastLocalReverseLookupForLIDOnlyViewers(t *testing.T) {
+	pns := statusTestPNs(4)
+	lids := []types.JID{}
+	for _, user := range []string{"901", "902", "903", "904", "905", "907"} {
+		lids = append(lids, types.NewJID(user, types.HiddenUserServer))
+	}
+	named := types.ContactInfo{FullName: "Saved"}
+	contacts := map[types.JID]types.ContactInfo{pns[0]: named}
+	for _, lid := range lids {
+		contacts[lid] = named
+	}
+	alias := lids[2]
+	alias.Device = 3
+	contacts[alias] = named
+	// Both numbers in the exclusion list must be honored, even when one
+	// resolves to a different LID in the forward lookup.
+	excluded := types.NewJID(pns[2].User, types.LegacyUserServer)
+	excluded.Device = 4
+	dbErr := errors.New("local LID lookup unavailable")
+	for _, readErr := range []error{nil, dbErr} {
+		client := newStatusTestClient(contacts, nil)
+		calls := make(map[types.JID]int)
+		client.Store.LIDs = statusReverseTestStore{
+			statusLIDStore: statusLIDStore{mappings: map[types.JID]types.JID{pns[0]: lids[0], pns[3]: types.NewJID("906", types.HiddenUserServer)}},
+			reverse:        map[types.JID]types.JID{lids[1]: pns[1], lids[2]: pns[2], lids[3]: pns[3], lids[5]: pns[0]}, calls: calls, err: readErr,
+		}
+		got, err := client.resolveStatusBroadcastRecipientsWithLookup(context.Background(), types.StatusPrivacy{Type: types.StatusPrivacyTypeBlacklist, List: []types.JID{excluded, pns[3]}}, func(_ context.Context, batch []types.JID) (map[types.JID]types.UserInfo, error) {
+			if !slices.Equal(batch, []types.JID{pns[2]}) {
+				t.Fatalf("unexpected WA lookup: %v", batch)
+			}
+			return map[types.JID]types.UserInfo{}, nil
+		})
+		if readErr != nil {
+			if !errors.Is(err, readErr) || len(got) != 0 {
+				t.Fatalf("read failure: %v %v", got, err)
+			}
+			continue
+		}
+		if err != nil || len(got) != 2 || !slices.Contains(got, lids[0]) || !slices.Contains(got, lids[1]) {
+			t.Fatalf("audience=%v err=%v", got, err)
+		}
+		if calls[lids[0]] != 0 || len(calls) != 5 {
+			t.Fatalf("unexpected reverse lookups: %v", calls)
+		}
+		for lid, n := range calls {
+			if n != 1 {
+				t.Fatalf("%v queried %d times", lid, n)
+			}
+		}
+	}
+}
+
 func TestStatusBroadcastSkippedViewerDoesNotBypassResolvedExclusions(t *testing.T) {
 	pns := statusTestPNs(3)
 	good := types.NewJID("90000000002", types.HiddenUserServer)
