@@ -82,7 +82,8 @@ func (n *Node) contentString() []string {
 	switch content := n.Content.(type) {
 	case []Node:
 		for _, item := range content {
-			if slices.Contains(redactedChildren[n.Tag], item.Tag) {
+			if slices.Contains(redactedChildren[n.Tag], item.Tag) ||
+				(n.Tag == "meta" && n.Attrs["type"] == "scheduled_message" && item.Tag == "key") {
 				item.Content = redacted
 			}
 			split = append(split, strings.Split(item.String(), "\n")...)

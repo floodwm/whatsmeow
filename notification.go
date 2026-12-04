@@ -453,6 +453,12 @@ func (cli *Client) handleMexNotification(ctx context.Context, node *waBinary.Nod
 		if !ok {
 			continue
 		}
+		if mnd.OpName == "NotificationScheduledMessagePost" {
+			if cli.EnableScheduledPosts && node.AttrGetter().JID("from") == types.ServerJID {
+				cli.finishScheduledPost(childData, mnd.Timestamp)
+			}
+			continue
+		}
 		var wrapper newsLetterEventWrapper
 		err := json.Unmarshal(childData, &wrapper)
 		if err != nil {

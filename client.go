@@ -86,10 +86,14 @@ type Client struct {
 	// If SynchronousAck is set, acks for messages will only be sent after all event handlers return.
 	SynchronousAck             bool
 	EnableDecryptedEventBuffer bool
-	lastDecryptedBufferClear   time.Time
-	unifiedSessionLock         sync.Mutex
-	lastUnifiedSessionSend     time.Time
-	UnifiedSessionInterval     time.Duration
+	// EnableScheduledPosts emits a normal outgoing Message after the server
+	// confirms publication. Configure before connecting. Pending data is volatile.
+	EnableScheduledPosts     bool
+	scheduledPosts           scheduledPostCache
+	lastDecryptedBufferClear time.Time
+	unifiedSessionLock       sync.Mutex
+	lastUnifiedSessionSend   time.Time
+	UnifiedSessionInterval   time.Duration
 
 	DisableLoginAutoReconnect bool
 
