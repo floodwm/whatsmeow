@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	waBinary "go.mau.fi/whatsmeow/binary"
@@ -18,6 +19,169 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
+
+func scheduledTestPair(t *testing.T, cli *Client, at time.Time) (func(string), func(string, string, time.Time)) {
+	t.Helper()
+	chat := types.NewJID("123", types.HiddenUserServer)
+	sealed, err := hex.DecodeString("0bfb6334b225554f37062018d8676fe9e7831d5319081927d9b18e710ca891f1c9a0bd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture := func(id string) {
+		info := types.MessageInfo{MessageSource: types.MessageSource{IsFromMe: true, Chat: chat}, ID: id}
+		cr := &waE2E.ConditionalRevealMessage{ConditionalRevealMessageType: waE2E.ConditionalRevealMessage_SCHEDULED_MESSAGE.Enum(), RevealKeyID: &id, EncIV: bytes.Repeat([]byte{0x13}, 12), EncPayload: sealed}
+		node := waBinary.Node{Content: []waBinary.Node{{Tag: "meta", Attrs: waBinary.Attrs{"type": "scheduled_message", "st": fmt.Sprint(at.Unix())}, Content: []waBinary.Node{{Tag: "key", Attrs: waBinary.Attrs{"rkid": id}, Content: bytes.Repeat([]byte{0x42}, 32)}}}}}
+		cli.captureScheduledPost(&node, &events.Message{Info: info, Message: &waE2E.Message{ConditionalRevealMessage: cr}})
+	}
+	return capture, func(id, status string, posted time.Time) {
+		cli.finishScheduledPost([]byte(fmt.Sprintf(`{"data":{"xwa2_notify_scheduled_message_post":{"chat_jid":%q,"rkid":%q,"status":%q,"error_code":null}}}`, chat.String(), id, status)), posted)
+	}
+}
+
+func TestScheduledPostConfirmationFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		at := time.Now().Truncate(time.Second)
+		cli := &Client{Log: waLog.Noop, EnableScheduledPosts: true}
+		received := make(chan *events.Message, 64)
+		cli.AddEventHandler(func(e any) { received <- e.(*events.Message) })
+		capture, notify := scheduledTestPair(t, cli, at)
+		for _, id := range []string{"ok", "cancel", "failed", "expired"} {
+			notify(id, "SUCCESS", at)
+		}
+		notify("cancel", "CANCELLED", at)
+		notify("failed", "FAILED", at)
+		notify("premature", "SUCCESS", at.Add(-time.Second))
+		if len(received) != 0 {
+			t.Fatal("confirmation alone dispatched a message")
+		}
+		capture("ok")
+		select {
+		case e := <-received:
+			if e.Info.ID != "ok" || !e.Info.Timestamp.Equal(at) || e.Message.GetConversation() != "scheduled-fixture" {
+				t.Fatal("wrong reconstructed message")
+			}
+		default:
+			t.Fatal("lost message when SUCCESS arrived before envelope")
+		}
+		for _, id := range []string{"ok", "cancel", "failed"} {
+			notify(id, "SUCCESS", at)
+			capture(id)
+			notify(id, "SUCCESS", at)
+		}
+		capture("premature")
+		time.Sleep(scheduledReorderWindow + time.Second) // virtual time
+		capture("expired")
+		if len(received) != 0 {
+			t.Fatal("replayed, cancelled, premature or expired post dispatched")
+		}
+		notify("expired", "SUCCESS", at)
+		if len(received) != 1 {
+			t.Fatal("expired confirmation prevented a fresh match")
+		}
+	})
+}
+
+func TestScheduledPostReorderedConcurrentDuplicates(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	cli := &Client{Log: waLog.Noop, EnableScheduledPosts: true}
+	received := make(chan string, 64)
+	cli.AddEventHandler(func(e any) { received <- e.(*events.Message).Info.ID })
+	capture, notify := scheduledTestPair(t, cli, at)
+	var wg sync.WaitGroup
+	for range 24 {
+		wg.Go(func() { notify("race", "SUCCESS", at) })
+		wg.Go(func() { capture("race") })
+	}
+	wg.Wait()
+	if len(received) != 1 || <-received != "race" {
+		t.Fatal("pair was lost or dispatched twice")
+	}
+}
+
+func TestScheduledPostUnmatchedConfirmationsBounded(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	cli := &Client{Log: waLog.Noop, EnableScheduledPosts: true}
+	capture, notify := scheduledTestPair(t, cli, at)
+	var ids []string
+	cli.AddEventHandler(func(e any) { ids = append(ids, e.(*events.Message).Info.ID) })
+	for i := range maxScheduledEntries + 1 {
+		notify(fmt.Sprint(i), "SUCCESS", at)
+	}
+	if n := cli.scheduledPosts.early.Len(); n != maxScheduledEntries {
+		t.Fatalf("unmatched confirmations: %d", n)
+	}
+	capture("0") // evicted notice: must wait for another SUCCESS
+	last := fmt.Sprint(maxScheduledEntries)
+	capture(last)
+	notify("0", "SUCCESS", at)
+	if len(ids) != 2 || ids[0] != last || ids[1] != "0" {
+		t.Fatalf("dispatched %v", ids)
+	}
+}
+
+func TestScheduledPostCapacityAndReplay(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	cli := &Client{Log: waLog.Noop, EnableScheduledPosts: true}
+	received := make(map[string]int)
+	cli.AddEventHandler(func(e any) { received[e.(*events.Message).Info.ID]++ })
+	capture, notify := scheduledTestPair(t, cli, at)
+	finish := func(id string) { notify(id, "SUCCESS", at) }
+	for i := range maxScheduledEntries + 1 {
+		id := fmt.Sprintf("done-%d", i)
+		capture(id)
+		finish(id)
+		if received[id] != 1 {
+			t.Fatalf("post %d: dispatched %d times, want 1", i+1, received[id])
+		}
+	}
+	for _, id := range []string{"done-0", fmt.Sprintf("done-%d", maxScheduledEntries)} {
+		capture(id)
+		finish(id)
+		if received[id] != 1 {
+			t.Fatalf("replayed completed post %q", id)
+		}
+	}
+	for i := range maxScheduledEntries {
+		capture(fmt.Sprintf("waiting-%d", i))
+	}
+	capture("overflow")
+	finish("overflow")
+	if received["overflow"] != 0 {
+		t.Fatal("accepted more than the active limit")
+	}
+	finish("waiting-0")
+	capture("overflow")
+	finish("overflow")
+	if received["overflow"] != 1 {
+		t.Fatal("did not release active slot")
+	}
+	for i := 1; i < maxScheduledEntries; i++ {
+		id := fmt.Sprintf("waiting-%d", i)
+		finish(id)
+		if received[id] != 1 {
+			t.Fatalf("lost pending post %q", id)
+		}
+	}
+	for i := range maxScheduledReplayIDs + 1 {
+		id := fmt.Sprintf("rotate-%d", i)
+		capture(id)
+		finish(id)
+		if received[id] != 1 {
+			t.Fatalf("lost post during replay cache rotation: %q", id)
+		}
+	}
+	c := &cli.scheduledPosts
+	if c.completed.Len() != maxScheduledReplayIDs || len(c.entries) != 0 || c.size != 0 {
+		t.Fatalf("unexpected cache usage: replay=%d pending=%d bytes=%d", c.completed.Len(), len(c.entries), c.size)
+	}
+	for _, id := range []string{"rotate-1", fmt.Sprintf("rotate-%d", maxScheduledReplayIDs)} {
+		capture(id)
+		finish(id)
+		if received[id] != 1 {
+			t.Fatalf("lost replay protection for retained ID %q", id)
+		}
+	}
+}
 
 func TestScheduledPostOnlyOnServerSuccess(t *testing.T) {
 	at := time.Now().Truncate(time.Second)

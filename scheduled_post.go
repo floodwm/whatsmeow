@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/elliotchance/orderedmap/v3"
 	"github.com/google/uuid"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -16,10 +17,12 @@ import (
 )
 
 const (
-	maxScheduledEntries = 256
-	maxScheduledPayload = 256 << 10
-	maxScheduledBytes   = 4 << 20
-	scheduledGrace      = 24 * time.Hour
+	maxScheduledEntries    = 256
+	maxScheduledReplayIDs  = 1024
+	scheduledReorderWindow = 10 * time.Minute
+	maxScheduledPayload    = 256 << 10
+	maxScheduledBytes      = 4 << 20
+	scheduledGrace         = 24 * time.Hour
 )
 
 type scheduledID struct {
@@ -30,11 +33,19 @@ type scheduledEnvelope struct {
 	info             types.MessageInfo
 	due              time.Time
 	key, iv, payload []byte
+	timer            *time.Timer
 }
 type scheduledPostCache struct {
 	sync.Mutex
-	entries map[scheduledID]*scheduledEnvelope
-	size    int
+	entries   map[scheduledID]*scheduledEnvelope
+	completed *orderedmap.OrderedMap[scheduledID, time.Time]
+	early     *orderedmap.OrderedMap[scheduledID, scheduledNotice]
+	size      int
+}
+
+type scheduledNotice struct {
+	posted  time.Time // zero for cancellation or failure
+	expires time.Time // based on local receipt time, not the server's clock
 }
 
 func scheduledKeyID(id string) string {
@@ -79,52 +90,127 @@ func (cli *Client) captureScheduledPost(node *waBinary.Node, evt *events.Message
 		cli.Log.Warnf("scheduled_post stage=ignored id=%s reason=invalid_envelope id_match=%t key_len=%d iv_len=%d payload_len=%d", evt.Info.ID, scheduledKeyID(cr.GetRevealKeyID()) == id.rkid, len(key), len(cr.GetEncIV()), len(cr.GetEncPayload()))
 		return
 	}
+	p := scheduledEnvelope{info: evt.Info, due: due, key: key, iv: cr.GetEncIV(), payload: cr.GetEncPayload()}
+	if posted := cli.bufferScheduledPost(id, &p, ttl); !posted.IsZero() {
+		cli.dispatchScheduledPost(p, posted)
+	}
+}
+
+func (cli *Client) bufferScheduledPost(id scheduledID, p *scheduledEnvelope, ttl time.Duration) time.Time {
+	c := &cli.scheduledPosts
 	c.Lock()
 	defer c.Unlock()
+	if c.alreadyCompletedLocked(id) {
+		return time.Time{}
+	}
 	if old := c.entries[id]; old != nil {
 		// A confirmation has no message ID or content hash to disambiguate
 		// two different messages using the same reveal identifier.
-		if old.payload != nil && (old.info.ID != evt.Info.ID || !old.due.Equal(due) || !bytes.Equal(old.payload, cr.GetEncPayload()) || !bytes.Equal(old.iv, cr.GetEncIV()) || !bytes.Equal(old.key, key)) {
-			c.size -= len(old.payload)
-			*old = scheduledEnvelope{}
-			cli.Log.Warnf("scheduled_post stage=ignored id=%s reason=conflicting_envelope", evt.Info.ID)
+		if old.info.ID != p.info.ID || !old.due.Equal(p.due) || !bytes.Equal(old.payload, p.payload) || !bytes.Equal(old.iv, p.iv) || !bytes.Equal(old.key, p.key) {
+			c.completeLocked(id, old)
+			cli.Log.Warnf("scheduled_post stage=ignored id=%s reason=conflicting_envelope", p.info.ID)
 		}
-		return
+		return time.Time{}
 	}
-	if len(c.entries) >= maxScheduledEntries || c.size+len(cr.GetEncPayload()) > maxScheduledBytes {
+	if c.early != nil {
+		if notice, ok := c.early.Get(id); ok {
+			c.early.Delete(id)
+			if time.Now().Before(notice.expires) && (notice.posted.IsZero() || !notice.posted.Before(p.due)) {
+				c.rememberCompletedLocked(id, p.due)
+				return notice.posted
+			}
+		}
+	}
+	if len(c.entries) >= maxScheduledEntries || c.size+len(p.payload) > maxScheduledBytes {
 		cli.Log.Warnf("Scheduled post cache full; publication cannot be reconstructed")
-		return
+		return time.Time{}
 	}
 	if c.entries == nil {
 		c.entries = make(map[scheduledID]*scheduledEnvelope)
 	}
-	p := &scheduledEnvelope{info: evt.Info, due: due, key: bytes.Clone(key), iv: bytes.Clone(cr.GetEncIV()), payload: bytes.Clone(cr.GetEncPayload())}
+	p.key, p.iv, p.payload = bytes.Clone(p.key), bytes.Clone(p.iv), bytes.Clone(p.payload)
 	c.entries[id] = p
 	c.size += len(p.payload)
-	cli.Log.Infof("scheduled_post stage=buffered id=%s", evt.Info.ID)
-	// No polling and no per-profile goroutine when unused. Consumed entries
-	// keep only a replay marker until expiry; release key and content immediately.
-	time.AfterFunc(ttl, func() {
+	cli.Log.Infof("scheduled_post stage=buffered id=%s", p.info.ID)
+	p.timer = time.AfterFunc(ttl, func() {
 		c.Lock()
-		if entry := c.entries[id]; entry != nil {
-			c.size -= len(entry.payload)
+		if c.entries[id] == p {
+			c.size -= len(p.payload)
 			delete(c.entries, id)
 		}
 		c.Unlock()
 	})
+	return time.Time{}
+}
+
+func (c *scheduledPostCache) alreadyCompletedLocked(id scheduledID) bool {
+	if c.completed != nil {
+		expires, ok := c.completed.Get(id)
+		if ok && time.Now().Before(expires) {
+			return true
+		}
+		if ok {
+			c.completed.Delete(id)
+		}
+	}
+	return false
+}
+
+// Pending envelopes and recent replay markers have independent budgets.
+func (c *scheduledPostCache) completeLocked(id scheduledID, p *scheduledEnvelope) {
+	p.timer.Stop()
+	delete(c.entries, id)
+	c.size -= len(p.payload)
+	c.rememberCompletedLocked(id, p.due)
+}
+
+func (c *scheduledPostCache) rememberCompletedLocked(id scheduledID, due time.Time) {
+	if c.completed == nil {
+		c.completed = orderedmap.NewOrderedMap[scheduledID, time.Time]()
+	}
+	if c.completed.Len() >= maxScheduledReplayIDs {
+		c.completed.Delete(c.completed.Front().Key)
+	}
+	c.completed.Set(id, due.Add(scheduledGrace))
 }
 
 func (c *scheduledPostCache) take(id scheduledID, posted time.Time) (scheduledEnvelope, bool) {
 	c.Lock()
 	defer c.Unlock()
 	p := c.entries[id]
-	if p == nil || p.payload == nil || (!posted.IsZero() && posted.Before(p.due)) {
+	if p == nil {
+		if !c.alreadyCompletedLocked(id) {
+			c.rememberNoticeLocked(id, posted)
+		}
 		return scheduledEnvelope{}, false
 	}
-	copy := *p
-	c.size -= len(p.payload)
-	*p = scheduledEnvelope{}
-	return copy, true
+	if !posted.IsZero() && posted.Before(p.due) {
+		return scheduledEnvelope{}, false
+	}
+	c.completeLocked(id, p)
+	return *p, true
+}
+
+func (c *scheduledPostCache) rememberNoticeLocked(id scheduledID, posted time.Time) {
+	now := time.Now()
+	if c.early == nil {
+		c.early = orderedmap.NewOrderedMap[scheduledID, scheduledNotice]()
+	}
+	if old, ok := c.early.Get(id); ok {
+		if now.Before(old.expires) {
+			// A repeated notice doesn't extend the window; cancellation wins.
+			if !old.posted.IsZero() && (posted.IsZero() || posted.After(old.posted)) {
+				old.posted = posted
+				c.early.Set(id, old)
+			}
+			return
+		}
+		c.early.Delete(id)
+	}
+	if c.early.Len() >= maxScheduledEntries {
+		c.early.Delete(c.early.Front().Key)
+	}
+	c.early.Set(id, scheduledNotice{posted: posted, expires: now.Add(scheduledReorderWindow)})
 }
 
 func (cli *Client) finishScheduledPost(data []byte, posted time.Time) {
@@ -155,9 +241,12 @@ func (cli *Client) finishScheduledPost(data []byte, posted time.Time) {
 	}
 	p, ok := cli.scheduledPosts.take(id, posted)
 	if !ok {
-		cli.Log.Debugf("scheduled_post stage=ignored reason=no_ready_envelope")
 		return
 	}
+	cli.dispatchScheduledPost(p, posted)
+}
+
+func (cli *Client) dispatchScheduledPost(p scheduledEnvelope, posted time.Time) {
 	plain, err := gcmutil.Decrypt(p.key, p.iv, p.payload, nil)
 	if err != nil {
 		cli.Log.Warnf("Scheduled post %s: invalid encrypted payload", p.info.ID)
