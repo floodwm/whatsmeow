@@ -35,25 +35,36 @@ func statusTestLIDResponse(pns []types.JID) (map[types.JID]types.UserInfo, error
 }
 
 func TestStatusBroadcastBulkQueryPacing(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		pns := statusTestPNs(201)
-		client := newStatusTestClient(nil, nil)
-		start := time.Now()
-		var sizes []int
-		var starts []time.Duration
-		got, err := client.resolveStatusBroadcastRecipientsWithLookup(context.Background(), types.StatusPrivacy{Type: types.StatusPrivacyTypeWhitelist, List: pns}, func(ctx context.Context, batch []types.JID) (map[types.JID]types.UserInfo, error) {
-			deadline, ok := ctx.Deadline()
-			if !ok || deadline.Sub(time.Now()) != 10*time.Second {
-				t.Fatalf("attempt budget=%v, want 10s", deadline.Sub(time.Now()))
-			}
-			sizes = append(sizes, len(batch))
-			starts = append(starts, time.Since(start))
-			return statusTestLIDResponse(batch)
+	for _, tt := range []struct {
+		count int
+		sizes []int
+	}{
+		{299, []int{299}},
+		{300, []int{300}},
+		{301, []int{300, 1}},
+	} {
+		t.Run(fmt.Sprint(tt.count), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pns := statusTestPNs(tt.count)
+				client := newStatusTestClient(nil, nil)
+				start := time.Now()
+				var sizes []int
+				var starts []time.Duration
+				got, err := client.resolveStatusBroadcastRecipientsWithLookup(context.Background(), types.StatusPrivacy{Type: types.StatusPrivacyTypeWhitelist, List: pns}, func(ctx context.Context, batch []types.JID) (map[types.JID]types.UserInfo, error) {
+					deadline, ok := ctx.Deadline()
+					if !ok || deadline.Sub(time.Now()) != 10*time.Second {
+						t.Fatalf("attempt budget=%v, want 10s", deadline.Sub(time.Now()))
+					}
+					sizes = append(sizes, len(batch))
+					starts = append(starts, time.Since(start))
+					return statusTestLIDResponse(batch)
+				})
+				if err != nil || len(got) != tt.count || !slices.Equal(sizes, tt.sizes) || !slices.Equal(starts, []time.Duration{0, time.Second}[:len(tt.sizes)]) {
+					t.Fatalf("recipients=%d sizes=%v starts=%v err=%v", len(got), sizes, starts, err)
+				}
+			})
 		})
-		if err != nil || len(got) != 201 || !slices.Equal(sizes, []int{100, 100, 1}) || !slices.Equal(starts, []time.Duration{0, time.Second, 2 * time.Second}) {
-			t.Fatalf("recipients=%d sizes=%v starts=%v err=%v", len(got), sizes, starts, err)
-		}
-	})
+	}
 }
 
 func TestStatusBroadcastConcurrentLookupRespectsPeerRateLimit(t *testing.T) {
@@ -65,7 +76,7 @@ func TestStatusBroadcastConcurrentLookupRespectsPeerRateLimit(t *testing.T) {
 		short, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		go func() {
-			_, err := cli.lookupStatusBroadcastLIDBatch(short, statusTestPNs(1), func(context.Context, []types.JID) (map[types.JID]types.UserInfo, error) {
+			_, err := cli.resolveStatusBroadcastRecipientsWithLookup(short, types.StatusPrivacy{Type: types.StatusPrivacyTypeWhitelist, List: statusTestPNs(1)}, func(context.Context, []types.JID) (map[types.JID]types.UserInfo, error) {
 				close(entered)
 				<-release
 				return nil, ErrIQRateOverLimit
@@ -75,7 +86,7 @@ func TestStatusBroadcastConcurrentLookupRespectsPeerRateLimit(t *testing.T) {
 		<-entered
 		var at time.Duration
 		go func() {
-			_, err := cli.lookupStatusBroadcastLIDBatch(context.Background(), statusTestPNs(2), func(_ context.Context, batch []types.JID) (map[types.JID]types.UserInfo, error) {
+			_, err := cli.resolveStatusBroadcastRecipientsWithLookup(context.Background(), types.StatusPrivacy{Type: types.StatusPrivacyTypeWhitelist, List: statusTestPNs(2)}, func(_ context.Context, batch []types.JID) (map[types.JID]types.UserInfo, error) {
 				at = time.Since(start)
 				return statusTestLIDResponse(batch)
 			})
@@ -86,7 +97,7 @@ func TestStatusBroadcastConcurrentLookupRespectsPeerRateLimit(t *testing.T) {
 		if err := <-first; !errors.Is(err, ErrIQRateOverLimit) {
 			t.Fatal(err)
 		}
-		if err := <-second; err != nil || at != 10*time.Second {
+		if err := <-second; err != nil || at != 30*time.Second {
 			t.Fatalf("second lookup after %v err=%v", at, err)
 		}
 	})
@@ -96,7 +107,7 @@ func TestStatusBroadcastRateLimitRetriesOnlyCurrentBatchOnce(t *testing.T) {
 	for _, secondFails := range []bool{false, true} {
 		t.Run(fmt.Sprint(secondFails), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				pns := statusTestPNs(101)
+				pns := statusTestPNs(301)
 				client := newStatusTestClient(nil, nil)
 				start := time.Now()
 				var queried [][]types.JID
@@ -109,14 +120,14 @@ func TestStatusBroadcastRateLimitRetriesOnlyCurrentBatchOnce(t *testing.T) {
 					}
 					return statusTestLIDResponse(batch)
 				})
-				if len(queried) != 3 || !slices.Equal(queried[0], pns[:100]) || !slices.Equal(queried[1], pns[100:]) || !slices.Equal(queried[2], pns[100:]) || !slices.Equal(starts, []time.Duration{0, time.Second, 11 * time.Second}) {
+				if len(queried) != 3 || !slices.Equal(queried[0], pns[:300]) || !slices.Equal(queried[1], pns[300:]) || !slices.Equal(queried[2], pns[300:]) || !slices.Equal(starts, []time.Duration{0, time.Second, 31 * time.Second}) {
 					t.Fatalf("query_count=%d starts=%v", len(queried), starts)
 				}
 				if secondFails {
 					if len(got) != 0 || !errors.Is(err, ErrIQRateOverLimit) {
 						t.Fatalf("partial audience or wrong error: %v, %v", got, err)
 					}
-				} else if err != nil || len(got) != 101 {
+				} else if err != nil || len(got) != len(pns) {
 					t.Fatalf("recovered audience=%v err=%v", got, err)
 				}
 			})
@@ -141,7 +152,8 @@ func TestStatusBroadcastNonRateErrorsAreNotRetried(t *testing.T) {
 func TestStatusBroadcastRateLimitInsufficientBudgetSkipsRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := newStatusTestClient(nil, nil)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// The cooldown would fit, but the next 10-second query would not.
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		start, calls := time.Now(), 0
 		got, err := client.resolveStatusBroadcastRecipientsWithLookup(ctx, types.StatusPrivacy{Type: types.StatusPrivacyTypeWhitelist, List: statusTestPNs(1)}, func(context.Context, []types.JID) (map[types.JID]types.UserInfo, error) {
@@ -192,7 +204,7 @@ func TestStatusBroadcastTotalBudgetIncludesBatchPauses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := newStatusTestClient(nil, nil)
 		start, calls := time.Now(), 0
-		got, err := client.resolveStatusBroadcastRecipientsWithLookup(context.Background(), types.StatusPrivacy{Type: types.StatusPrivacyTypeWhitelist, List: statusTestPNs(301)}, func(ctx context.Context, batch []types.JID) (map[types.JID]types.UserInfo, error) {
+		got, err := client.resolveStatusBroadcastRecipientsWithLookup(context.Background(), types.StatusPrivacy{Type: types.StatusPrivacyTypeWhitelist, List: statusTestPNs(1801)}, func(ctx context.Context, batch []types.JID) (map[types.JID]types.UserInfo, error) {
 			calls++
 			select {
 			case <-time.After(9 * time.Second):
@@ -201,7 +213,7 @@ func TestStatusBroadcastTotalBudgetIncludesBatchPauses(t *testing.T) {
 				return nil, ctx.Err()
 			}
 		})
-		if len(got) != 0 || calls != 3 || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 30*time.Second {
+		if len(got) != 0 || calls != 6 || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 60*time.Second {
 			t.Fatalf("calls=%d elapsed=%v err=%v", calls, time.Since(start), err)
 		}
 	})

@@ -19,11 +19,11 @@ import (
 // Local policy, not a published WhatsApp rate limit. Only status LID recovery
 // uses these budgets: ordinary user-info queries and sends are unchanged.
 const (
-	statusLIDBatchSize      = 100
-	statusLIDLookupTimeout  = 30 * time.Second
+	statusLIDBatchSize      = 300
+	statusLIDLookupTimeout  = 60 * time.Second
 	statusLIDAttemptTimeout = 10 * time.Second
 	statusLIDBatchDelay     = time.Second
-	statusLIDRateLimitDelay = 10 * time.Second
+	statusLIDRateLimitDelay = 30 * time.Second
 )
 
 func waitStatusLIDQuery(ctx context.Context, delay time.Duration) error {
@@ -40,7 +40,7 @@ func waitStatusLIDQuery(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func (cli *Client) lookupStatusBroadcastLIDBatch(ctx context.Context, pns []types.JID, lookup func(context.Context, []types.JID) (map[types.JID]types.UserInfo, error)) (map[types.JID]types.UserInfo, error) {
+func (cli *Client) lookupStatusBroadcastLIDBatch(ctx context.Context, pns []types.JID, batchNo, missing int, lookup func(context.Context, []types.JID) (map[types.JID]types.UserInfo, error)) (map[types.JID]types.UserInfo, error) {
 	select {
 	case cli.statusLIDGate <- struct{}{}:
 		defer func() { <-cli.statusLIDGate }()
@@ -75,16 +75,29 @@ func (cli *Client) lookupStatusBroadcastLIDBatch(ctx context.Context, pns []type
 			err = ctxErr
 		}
 		cancel()
+		if attempt > 0 {
+			// Don't log the raw USync error: it can include a contact identifier.
+			switch {
+			case err == nil:
+				cli.Log.Infof("Status audience LID retry: batch=%d missing=%d count=%d result=ok", batchNo, missing, len(pns))
+			case errors.Is(err, ErrIQRateOverLimit):
+				cli.Log.Warnf("Status audience LID retry: batch=%d missing=%d count=%d result=rate_limited", batchNo, missing, len(pns))
+			default:
+				cli.Log.Warnf("Status audience LID retry: batch=%d missing=%d count=%d result=error", batchNo, missing, len(pns))
+			}
+			return info, err
+		}
 		if err == nil {
 			return info, nil
 		}
-		if attempt > 0 || !errors.Is(err, ErrIQRateOverLimit) {
+		if !errors.Is(err, ErrIQRateOverLimit) {
 			return nil, err
 		}
-		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= statusLIDRateLimitDelay {
-			return nil, err // No time for the cooldown and any useful retry.
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < statusLIDRateLimitDelay+statusLIDAttemptTimeout {
+			cli.Log.Warnf("Status audience LID rate-limited: batch=%d missing=%d count=%d retry=skipped_budget", batchNo, missing, len(pns))
+			return nil, err
 		}
-		cli.Log.Warnf("Status audience LID query rate-limited: count=%d retry_delay=%s", len(pns), statusLIDRateLimitDelay)
+		cli.Log.Warnf("Status audience LID rate-limited: batch=%d missing=%d count=%d retry_delay=%s", batchNo, missing, len(pns), statusLIDRateLimitDelay)
 	}
 }
 

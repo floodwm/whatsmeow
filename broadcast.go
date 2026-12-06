@@ -138,7 +138,7 @@ func (cli *Client) resolveStatusBroadcastRecipientsWithLookup(ctx context.Contex
 				}
 				batch := missing[start:min(start+statusLIDBatchSize, len(missing))]
 				var info map[types.JID]types.UserInfo
-				info, err = cli.lookupStatusBroadcastLIDBatch(lookupCtx, batch, lookup)
+				info, err = cli.lookupStatusBroadcastLIDBatch(lookupCtx, batch, start/statusLIDBatchSize+1, len(missing), lookup)
 				if err != nil {
 					return nil, fmt.Errorf("failed to fetch missing status audience LIDs: %w", err)
 				}

@@ -93,8 +93,8 @@ func TestStatusBroadcastRecoveryPreservesQueryAndPrivacyErrors(t *testing.T) {
 func TestStatusBroadcastRecoveryBatchesAndDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var pns []types.JID
-		want := make([]types.JID, 0, 121)
-		for i := range 121 {
+		want := make([]types.JID, 0, 321)
+		for i := range 321 {
 			pns = append(pns, types.NewJID(fmt.Sprintf("7%010d", i+1), types.DefaultUserServer))
 			want = append(want, types.NewJID(fmt.Sprintf("9%010d", i+1), types.HiddenUserServer))
 		}
@@ -114,7 +114,7 @@ func TestStatusBroadcastRecoveryBatchesAndDeadline(t *testing.T) {
 			}
 			return result, nil
 		})
-		if err != nil || !slices.Equal(got, want) || !slices.Equal(batches, []int{100, 21}) {
+		if err != nil || !slices.Equal(got, want) || !slices.Equal(batches, []int{300, 21}) {
 			t.Fatalf("got %d recipients, batches=%v err=%v", len(got), batches, err)
 		}
 		for _, deadline := range deadlines {
@@ -127,7 +127,7 @@ func TestStatusBroadcastRecoveryBatchesAndDeadline(t *testing.T) {
 
 func TestStatusBroadcastRecoveryCancellationStopsFurtherBatches(t *testing.T) {
 	var pns []types.JID
-	for i := range 101 {
+	for i := range 301 {
 		pns = append(pns, types.NewJID(fmt.Sprintf("7%010d", i+1), types.DefaultUserServer))
 	}
 	client := newStatusTestClient(nil, nil)
@@ -159,7 +159,7 @@ func TestStatusBroadcastCachedAudienceSkipsNetwork(t *testing.T) {
 
 func TestStatusBroadcastRecoveryDistinguishesOmittedUsersFromBatchFailure(t *testing.T) {
 	var pns []types.JID
-	for i := range 101 {
+	for i := range 301 {
 		pns = append(pns, types.NewJID(fmt.Sprintf("7%010d", i+1), types.DefaultUserServer))
 	}
 	for _, failure := range []string{"partial batch", "later batch error", "deadline expires after response"} {
@@ -189,7 +189,7 @@ func TestStatusBroadcastRecoveryDistinguishesOmittedUsersFromBatchFailure(t *tes
 					return result, nil
 				})
 				if failure == "partial batch" {
-					if err != nil || calls != 2 || len(got) != 99 {
+					if err != nil || calls != 2 || len(got) != len(pns)-2 {
 						t.Fatalf("valid peers lost: recipients=%d calls=%d err=%v", len(got), calls, err)
 					}
 					return
